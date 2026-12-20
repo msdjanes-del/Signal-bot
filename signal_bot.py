@@ -1,18 +1,8 @@
-
-
-    
-
-
 import os
-
-import json
-
+import time
 import ccxt
-
 import pandas as pd
-
 import requests
-
 SYMBOLS = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
 
 TIMEFRAME = "15m"
