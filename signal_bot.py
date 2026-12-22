@@ -12,15 +12,15 @@ SYMBOLS = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
 
 TIMEFRAME = "15m"
 
-EXCHANGE = ccxt.okx({"enableRateLimit": True})
-
-STATE = "last_sent.json"
+STATE_FILE = "last_sent.json"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
 CHAT_ID = os.getenv("CHAT_ID", "")
 
-def send_message(message):
+exchange = ccxt.binance({"enableRateLimit": True})
+
+def send_telegram(message):
 
     if not BOT_TOKEN or not CHAT_ID:
 
@@ -38,19 +38,37 @@ def send_message(message):
 
     )
 
-    print("Telegram:", response.status_code, response.text[:200])
-
     response.raise_for_status()
 
-def get_data(symbol, timeframe="15m", limit=250):
+    return response.json().get("ok", False)
 
-    candles = EXCHANGE.fetch_ohlcv(
+def load_state():
 
-        symbol, timeframe=timeframe, limit=limit
+    try:
+
+        with open(STATE_FILE, "r") as file:
+
+            return json.load(file)
+
+    except (OSError, ValueError):
+
+        return {}
+
+def save_state(state):
+
+    with open(STATE_FILE, "w") as file:
+
+        json.dump(state, file)
+
+def get_signal(symbol):
+
+    candles = exchange.fetch_ohlcv(
+
+        symbol, timeframe=TIMEFRAME, limit=220
 
     )
 
-    return pd.DataFrame(
+    df = pd.DataFrame(
 
         candles,
 
@@ -58,19 +76,35 @@ def get_data(symbol, timeframe="15m", limit=250):
 
     )
 
-def calculate(df):
+    # Oxirgi tugallanmagan shamni ishlatmaymiz
 
-    df = df.copy()
+    df = df.iloc[:-1].copy()
 
-    close = df["close"]
+    df["ema50"] = df["close"].ewm(
 
-    # RSI
+        span=50, adjust=False
 
-    delta = close.diff()
+    ).mean()
 
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
+    df["ema200"] = df["close"].ewm(
 
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+        span=200, adjust=False
+
+    ).mean()
+
+    delta = df["close"].diff()
+
+    gain = delta.clip(lower=0).ewm(
+
+        alpha=1 / 14, adjust=False
+
+    ).mean()
+
+    loss = (-delta.clip(upper=0)).ewm(
+
+        alpha=1 / 14, adjust=False
+
+    ).mean()
 
     df["rsi"] = 100 - 100 / (
 
@@ -78,215 +112,91 @@ def calculate(df):
 
     )
 
-    # EMA 50 / 200
+    candle = df.iloc[-1]
 
-    df["ema50"] = close.ewm(span=50, adjust=False).mean()
+    entry = float(candle["close"])
 
-    df["ema200"] = close.ewm(span=200, adjust=False).mean()
+    if pd.isna(candle["rsi"]):
 
-    # MACD
+        return None
 
-    ema12 = close.ewm(span=12, adjust=False).mean()
+    side = None
 
-    ema26 = close.ewm(span=26, adjust=False).mean()
+    if candle["ema50"] > candle["ema200"] and candle["rsi"] > 50:
 
-    df["macd"] = ema12 - ema26
+        side = "BUY"
 
-    df["macd_signal"] = df["macd"].ewm(
+    elif candle["ema50"] < candle["ema200"] and candle["rsi"] < 50:
 
-        span=9, adjust=False
+        side = "SELL"
 
-    ).mean()
+    if side is None:
 
-    # Bollinger Bands
+        return None
 
-    middle = close.rolling(20).mean()
+    if side == "BUY":
 
-    std = close.rolling(20).std()
+        tp = entry * 1.02
 
-    df["bb_upper"] = middle + 2 * std
+        sl = entry * 0.99
 
-    df["bb_lower"] = middle - 2 * std
+        tp_percent = "+2%"
 
-    # Volume
+        sl_percent = "-1%"
 
-    df["volume_avg"] = df["volume"].rolling(20).mean()
+    else:
 
-    # ATR
+        tp = entry * 0.98
 
-    prev = close.shift(1)
+        sl = entry * 1.01
 
-    tr = pd.concat([
+        tp_percent = "-2%"
 
-        df["high"] - df["low"],
+        sl_percent = "+1%"
 
-        (df["high"] - prev).abs(),
+    message = (
 
-        (df["low"] - prev).abs()
+        f"{side} — {symbol}\n"
 
-    ], axis=1).max(axis=1)
+        f"Entry: {entry:.4f}\n"
 
-    df["atr"] = tr.rolling(14).mean()
+        f"Take Profit: {tp:.4f} ({tp_percent})\n"
 
-    return df
-
-def candle_pattern(df):
-
-    c = df.iloc[-2]
-
-    p = df.iloc[-3]
-
-    body = abs(c.close - c.open)
-
-    upper = c.high - max(c.open, c.close)
-
-    lower = min(c.open, c.close) - c.low
-
-    if p.close < p.open and c.close > c.open:
-
-        if c.close >= p.open and c.open <= p.close:
-
-            return "Bullish Engulfing"
-
-    if p.close > p.open and c.close < c.open:
-
-        if c.close <= p.open and c.open >= p.close:
-
-            return "Bearish Engulfing"
-
-    if body > 0 and lower >= 2 * body and upper <= body * 0.5:
-
-        return "Hammer"
-
-    if body > 0 and upper >= 2 * body and lower <= body * 0.5:
-
-        return "Shooting Star"
-
-    return "Aniq pattern yo'q"
-
-def analyze(symbol):
-
-    df = calculate(get_data(symbol, "15m", 250))
-
-    hourly = get_data(symbol, "1h", 30)
-
-    c = df.iloc[-2]
-
-    h = hourly.iloc[-2]
-
-    change_1h = (
-
-        h.close / hourly.iloc[-3].close - 1
-
-    ) * 100
-
-    change_24h = (
-
-        h.close / hourly.iloc[-26].close - 1
-
-    ) * 100
-
-    volume_status = (
-
-        "Yuqori" if c.volume > c.volume_avg else "Past yoki odatiy"
+        f"Stop Loss: {sl:.4f} ({sl_percent})"
 
     )
 
-    ema_status = (
-
-        "EMA50 > EMA200" if c.ema50 > c.ema200
-
-        else "EMA50 < EMA200"
-
-    )
-
-    macd_status = (
-
-        "MACD yuqorida" if c.macd > c.macd_signal
-
-        else "MACD pastda"
-
-    )
-
-    return (
-
-        f"📊 {symbol} | 15m\n"
-
-        f"💰 Narx: {c.close:.4f} USDT\n\n"
-
-        f"1. RSI: {c.rsi:.2f}\n"
-
-        f"2. EMA: {ema_status}\n"
-
-        f"3. MACD: {macd_status}\n"
-
-        f"   Qiymat: {c.macd:.4f}\n"
-
-        f"4. Bollinger yuqori: {c.bb_upper:.4f}\n"
-
-        f"   Bollinger quyi: {c.bb_lower:.4f}\n"
-
-        f"5. Volume: {volume_status}\n"
-
-        f"6. ATR: {c.atr:.4f}\n"
-
-        f"7. Sham: {candle_pattern(df)}\n"
-
-        f"8. 1H o'zgarish: {change_1h:+.2f}%\n"
-
-        f"9. 24H o'zgarish: {change_24h:+.2f}%\n\n"
-
-        "Bu indikatorlar tahliliy ma'lumot, kafolatli prognoz emas."
-
-    )
+    return int(candle["time"]), message
 
 def main():
 
-    if not BOT_TOKEN or not CHAT_ID:
-
-        raise ValueError("Telegram secrets tekshirilishi kerak")
-
-    state = {}
-
-    try:
-
-        with open(STATE, "r") as f:
-
-            state = json.load(f)
-
-    except (OSError, ValueError):
-
-        pass
-
-    if os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch":
-
-        send_message("✅ Yangi tahlil botimiz ishga tushdi!")
+    state = load_state()
 
     for symbol in SYMBOLS:
 
         try:
 
-            df = get_data(symbol, "15m", 250)
+            result = get_signal(symbol)
 
-            timestamp = int(df.iloc[-2]["time"])
-
-            if state.get(symbol) == timestamp:
+            if result is None:
 
                 continue
 
-            report = analyze(symbol)
+            candle_time, message = result
 
-            send_message(report)
+            if state.get(symbol) == candle_time:
 
-            state[symbol] = timestamp
+                continue
+
+            if send_telegram(message):
+
+                state[symbol] = candle_time
+
+                save_state(state)
 
         except Exception as error:
 
-            print(f"{symbol} xatosi: {error}")
-
-    with open(STATE, "w") as f:
-
-        json.dump(state, f)
+            print(f"{symbol}: {error}")
 
 if __name__ == "__main__":
 
