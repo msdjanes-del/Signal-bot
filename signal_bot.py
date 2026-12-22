@@ -1,4 +1,4 @@
-import json, os
+, os
 import ccxt
 import pandas as pd
 import requests
